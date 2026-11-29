@@ -1,0 +1,315 @@
+rules_version = '2';
+
+// Prototype de règles à relire avant une vraie tablée élargie.
+// Elles verrouillent le repas : chacun son profil, chacun ses votes,
+// l'auteur seul peut retoucher son plat, et un plat déjà voté ne part plus.
+
+// ===============================================================
+// Modèle supposé
+// ===============================================================
+//
+// Collection: profiles
+// Document ID: uid Firebase (auth anonyme)
+// Fields:
+//   - displayName: string (requis, 1–40, au moins un caractère non blanc) - prénom public
+//   - createdAt: timestamp (requis, immuable, == request.time à la création)
+//   - updatedAt: timestamp (requis, == request.time à chaque écriture)
+// Aucun e-mail, téléphone ou rôle. Lecture pour tout authentifié, écriture propriétaire.
+//
+// Collection: dishes
+// Document ID: 1–128 caractères [A-Za-z0-9]
+// Fields:
+//   - name: string (requis, 1–80)
+//   - description: string (requis, 0–200, peut être vide)
+//   - category: string (requis, entree | plat | dessert | autre)
+//   - authorId: string (requis, immuable, == auth.uid à la création)
+//   - authorName: string (requis, 1–40, == displayName du profil à la création, ensuite immuable)
+//   - createdAt: timestamp (requis, immuable, == request.time à la création)
+//   - yesCount / noCount / voteCount: int (requis, 0–500, voteCount == yes + no)
+//   - hasReceivedVote: bool (requis, false à la création ; true dès le premier vote, jamais l'inverse)
+//     Invariant : voteCount > 0 implique hasReceivedVote == true.
+// Suppression seulement si authorId == auth.uid ET hasReceivedVote == false ET voteCount == 0.
+//
+// Collection: votes
+// Document ID: {dishId}_{uid}
+// Fields:
+//   - dishId: string (requis, même id que dans le chemin)
+//   - voterId: string (requis, == auth.uid, immuable)
+//   - choice: string (requis, yes | no)
+//   - voterName: string (requis, == displayName courant du profil)
+//   - updatedAt: timestamp (requis, == request.time)
+// Création et changement de choix uniquement dans la même transaction que la mise à jour
+// des compteurs du plat (get / getAfter). Suppression interdite.
+//
+// Requêtes client autorisées si authentifié, sans filtre :
+//   profiles, dishes, votes (collection entière, onSnapshot et getDocs).
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return request.resource.data.authorId == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return request.resource.data.authorId == resource.data.authorId;
+    }
+
+    function textOk(value, minLen, maxLen) {
+      return value is string
+        && value.size() >= minLen
+        && value.size() <= maxLen
+        && value.matches('.*\\S.*')
+        && !(value.matches('.*[\\n\\r].*'));
+    }
+
+    function optionalText(value, maxLen) {
+      return value is string
+        && value.size() <= maxLen
+        && !(value.matches('.*[\\n\\r].*'));
+    }
+
+    function isValidProfile(data) {
+      return data.keys().hasOnly(['displayName', 'createdAt', 'updatedAt'])
+        && textOk(data.displayName, 1, 40)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDish(data) {
+      return data.keys().hasOnly(['name', 'description', 'category', 'authorId', 'authorName', 'createdAt', 'yesCount', 'noCount', 'voteCount', 'hasReceivedVote'])
+        && textOk(data.name, 1, 80)
+        && optionalText(data.description, 200)
+        && data.category in ['entree', 'plat', 'dessert', 'autre']
+        && data.authorId is string
+        && data.authorId.size() > 0
+        && data.authorId.size() <= 128
+        && textOk(data.authorName, 1, 40)
+        && data.createdAt is timestamp
+        && data.yesCount is int
+        && data.noCount is int
+        && data.voteCount is int
+        && data.yesCount >= 0
+        && data.noCount >= 0
+        && data.voteCount >= 0
+        && data.yesCount <= 500
+        && data.noCount <= 500
+        && data.voteCount <= 500
+        && data.voteCount == data.yesCount + data.noCount
+        && data.hasReceivedVote is bool
+        && (data.voteCount == 0 || data.hasReceivedVote == true);
+    }
+
+    function profileName() {
+      return get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data.displayName;
+    }
+
+    function isValidVote(data) {
+      return data.keys().hasOnly(['dishId', 'voterId', 'choice', 'voterName', 'updatedAt'])
+        && data.dishId is string
+        && data.dishId.size() > 0
+        && data.dishId.size() <= 128
+        && data.dishId.matches('^[A-Za-z0-9]+$')
+        && data.voterId == request.auth.uid
+        && (data.choice == 'yes' || data.choice == 'no')
+        && textOk(data.voterName, 1, 40)
+        && data.voterName == profileName()
+        && data.updatedAt == request.time;
+    }
+
+    function dishPath(dishId) {
+      return /databases/$(database)/documents/dishes/$(dishId);
+    }
+
+    function votePath(dishId) {
+      return /databases/$(database)/documents/votes/$(dishId + '_' + request.auth.uid);
+    }
+
+    function sameStory(before, after) {
+      return before.name == after.name
+        && before.description == after.description
+        && before.category == after.category
+        && before.authorId == after.authorId
+        && before.authorName == after.authorName
+        && before.createdAt == after.createdAt;
+    }
+
+    function storySame() {
+      return sameStory(resource.data, request.resource.data);
+    }
+
+    function counterKeysOnly() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['yesCount', 'noCount', 'voteCount', 'hasReceivedVote']);
+    }
+
+    function isAuthorContentUpdate() {
+      return isOwner(resource.data.authorId)
+        && uidNotModified()
+        && request.resource.data.authorName == resource.data.authorName
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.yesCount == resource.data.yesCount
+        && request.resource.data.noCount == resource.data.noCount
+        && request.resource.data.voteCount == resource.data.voteCount
+        && request.resource.data.hasReceivedVote == resource.data.hasReceivedVote
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['name', 'description', 'category']);
+    }
+
+    function sideUp(before, after, choice) {
+      return (choice == 'yes'
+          && after.yesCount == before.yesCount + 1
+          && after.noCount == before.noCount)
+        || (choice == 'no'
+          && after.noCount == before.noCount + 1
+          && after.yesCount == before.yesCount);
+    }
+
+    function newVoteMath(dishId) {
+      return !exists(votePath(dishId))
+        && existsAfter(votePath(dishId))
+        && getAfter(votePath(dishId)).data.voterId == request.auth.uid
+        && getAfter(votePath(dishId)).data.dishId == dishId
+        && request.resource.data.hasReceivedVote == true
+        && request.resource.data.voteCount == resource.data.voteCount + 1
+        && sideUp(resource.data, request.resource.data, getAfter(votePath(dishId)).data.choice);
+    }
+
+    function flipMath(dishId) {
+      return exists(votePath(dishId))
+        && existsAfter(votePath(dishId))
+        && get(votePath(dishId)).data.voterId == request.auth.uid
+        && getAfter(votePath(dishId)).data.voterId == request.auth.uid
+        && get(votePath(dishId)).data.choice != getAfter(votePath(dishId)).data.choice
+        && resource.data.hasReceivedVote == true
+        && request.resource.data.hasReceivedVote == true
+        && request.resource.data.voteCount == resource.data.voteCount
+        && (
+          (get(votePath(dishId)).data.choice == 'yes'
+            && getAfter(votePath(dishId)).data.choice == 'no'
+            && request.resource.data.yesCount == resource.data.yesCount - 1
+            && request.resource.data.noCount == resource.data.noCount + 1)
+          || (get(votePath(dishId)).data.choice == 'no'
+            && getAfter(votePath(dishId)).data.choice == 'yes'
+            && request.resource.data.noCount == resource.data.noCount - 1
+            && request.resource.data.yesCount == resource.data.yesCount + 1)
+        );
+    }
+
+    function newVoteMatchesDish(dishId, choice) {
+      return exists(dishPath(dishId))
+        && existsAfter(dishPath(dishId))
+        && sameStory(get(dishPath(dishId)).data, getAfter(dishPath(dishId)).data)
+        && getAfter(dishPath(dishId)).data.hasReceivedVote == true
+        && getAfter(dishPath(dishId)).data.voteCount == get(dishPath(dishId)).data.voteCount + 1
+        && sideUp(get(dishPath(dishId)).data, getAfter(dishPath(dishId)).data, choice);
+    }
+
+    function dishUntouched(dishId) {
+      return exists(dishPath(dishId))
+        && existsAfter(dishPath(dishId))
+        && sameStory(get(dishPath(dishId)).data, getAfter(dishPath(dishId)).data)
+        && get(dishPath(dishId)).data.yesCount == getAfter(dishPath(dishId)).data.yesCount
+        && get(dishPath(dishId)).data.noCount == getAfter(dishPath(dishId)).data.noCount
+        && get(dishPath(dishId)).data.voteCount == getAfter(dishPath(dishId)).data.voteCount
+        && get(dishPath(dishId)).data.hasReceivedVote == getAfter(dishPath(dishId)).data.hasReceivedVote;
+    }
+
+    function flipMatchesDish(dishId, beforeChoice, afterChoice) {
+      return beforeChoice != afterChoice
+        && exists(dishPath(dishId))
+        && existsAfter(dishPath(dishId))
+        && sameStory(get(dishPath(dishId)).data, getAfter(dishPath(dishId)).data)
+        && get(dishPath(dishId)).data.hasReceivedVote == true
+        && getAfter(dishPath(dishId)).data.hasReceivedVote == true
+        && getAfter(dishPath(dishId)).data.voteCount == get(dishPath(dishId)).data.voteCount
+        && (
+          (beforeChoice == 'yes'
+            && afterChoice == 'no'
+            && getAfter(dishPath(dishId)).data.yesCount == get(dishPath(dishId)).data.yesCount - 1
+            && getAfter(dishPath(dishId)).data.noCount == get(dishPath(dishId)).data.noCount + 1)
+          || (beforeChoice == 'no'
+            && afterChoice == 'yes'
+            && getAfter(dishPath(dishId)).data.noCount == get(dishPath(dishId)).data.noCount - 1
+            && getAfter(dishPath(dishId)).data.yesCount == get(dishPath(dishId)).data.yesCount + 1)
+        );
+    }
+
+    match /profiles/{userId} {
+      allow read: if isAuthenticated();
+      allow create: if isOwner(userId)
+        && isValidProfile(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidProfile(request.resource.data)
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /dishes/{dishId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isAuthenticated()
+        && dishId.size() > 0
+        && dishId.size() <= 128
+        && dishId.matches('^[A-Za-z0-9]+$')
+        && isValidDish(request.resource.data)
+        && uidUnchanged()
+        && request.resource.data.authorName == profileName()
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.yesCount == 0
+        && request.resource.data.noCount == 0
+        && request.resource.data.voteCount == 0
+        && request.resource.data.hasReceivedVote == false;
+
+      allow update: if isValidDish(request.resource.data) && isAuthorContentUpdate();
+
+      allow update: if isValidDish(request.resource.data)
+        && counterKeysOnly()
+        && storySame()
+        && (newVoteMath(dishId) || flipMath(dishId));
+
+      allow delete: if isOwner(resource.data.authorId)
+        && isValidDish(resource.data)
+        && resource.data.hasReceivedVote == false
+        && resource.data.voteCount == 0;
+    }
+
+    match /votes/{voteId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isAuthenticated()
+        && isValidVote(request.resource.data)
+        && voteId == request.resource.data.dishId + '_' + request.auth.uid
+        && newVoteMatchesDish(request.resource.data.dishId, request.resource.data.choice);
+
+      allow update: if isValidVote(request.resource.data)
+        && voteId == request.resource.data.dishId + '_' + request.auth.uid
+        && request.resource.data.dishId == resource.data.dishId
+        && request.resource.data.voterId == resource.data.voterId
+        && (
+          (request.resource.data.choice == resource.data.choice
+            && dishUntouched(resource.data.dishId))
+          || (request.resource.data.choice != resource.data.choice
+            && flipMatchesDish(resource.data.dishId, resource.data.choice, request.resource.data.choice))
+        );
+
+      allow delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "name": "repas-noel",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint",
+    "test:rules": "firebase emulators:exec --only firestore --project demo-repas-noel \"node --test --test-force-exit tests/firestore.rules.test.mjs\""
+  },
+  "dependencies": {
+    "firebase": "^12.19.0",
+    "next": "16.4.6",
+    "react": "19.3.0",
+    "react-dom": "19.3.0"
+  },
+  "overrides": {
+    "@firebase/app": "0.16.7",
+    "@firebase/app-compat": "0.5.23"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^5.0.2",
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^9",
+    "eslint-config-next": "16.4.6",
+    "firebase-tools": "^15.37.0",
+    "typescript": "^5"
+  }
+}
